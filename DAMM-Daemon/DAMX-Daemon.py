@@ -522,6 +522,9 @@ class DAMXManager:
         if self.enek5130_hid_device:
             available.add("enek5130_hid_rgb")
 
+        if self._get_kbd_backlight_dir():
+            available.add("kbd_backlight")
+
         return available
 
     def _check_four_zone_kb(self) -> bool:
@@ -542,6 +545,42 @@ class DAMXManager:
                 return path
 
         return None
+
+    def _get_kbd_backlight_dir(self) -> Optional[str]:
+        """Return the sysfs LED directory for single-zone keyboard backlight if present."""
+        preferred = "/sys/class/leds/acer-wmi::kbd_backlight"
+        if os.path.exists(os.path.join(preferred, "brightness")):
+            return preferred
+        leds_root = "/sys/class/leds"
+        if os.path.isdir(leds_root):
+            for entry in sorted(os.listdir(leds_root)):
+                if "kbd_backlight" in entry:
+                    candidate = os.path.join(leds_root, entry)
+                    if os.path.exists(os.path.join(candidate, "brightness")):
+                        return candidate
+        return None
+
+    def get_kbd_backlight(self) -> Dict[str, int]:
+        """Return current and maximum brightness for single-zone keyboard backlight."""
+        led_dir = self._get_kbd_backlight_dir()
+        if not led_dir:
+            return {"brightness": 0, "max_brightness": 0}
+        try:
+            cur = int(self._read_file(os.path.join(led_dir, "brightness")) or "0")
+            mx = int(self._read_file(os.path.join(led_dir, "max_brightness")) or "4")
+            return {"brightness": max(0, min(cur, mx)), "max_brightness": max(1, mx)}
+        except ValueError:
+            return {"brightness": 0, "max_brightness": 4}
+
+    def set_kbd_backlight(self, brightness: int) -> bool:
+        """Set single-zone keyboard backlight brightness."""
+        led_dir = self._get_kbd_backlight_dir()
+        if not led_dir:
+            return False
+        info = self.get_kbd_backlight()
+        mx = info["max_brightness"]
+        clamped = max(0, min(int(brightness), mx))
+        return self._write_file(os.path.join(led_dir, "brightness"), str(clamped))
 
     def _read_file(self, path: str) -> str:
         """Read from a VFS file"""
@@ -1086,6 +1125,9 @@ class DAMXManager:
         if "back_logo" in self.available_features:
             settings["back_logo_color"] = self.get_back_logo_color()
 
+        if "kbd_backlight" in self.available_features:
+            settings["kbd_backlight"] = self.get_kbd_backlight()
+
         return settings
 
 
@@ -1451,6 +1493,28 @@ class DaemonServer:
                         "enabled": enabled
                     } if success else None,
                     "error": "Failed to set back logo/lightbar color" if not success else None
+                }
+
+            elif command == "set_kbd_backlight":
+                if "kbd_backlight" not in self.manager.available_features:
+                    return {
+                        "success": False,
+                        "error": "Keyboard backlight control is not supported on this device"
+                    }
+
+                try:
+                    brightness = int(params.get("brightness", 0))
+                except (TypeError, ValueError):
+                    return {
+                        "success": False,
+                        "error": "Invalid brightness value"
+                    }
+                success = self.manager.set_kbd_backlight(brightness)
+                info = self.manager.get_kbd_backlight()
+                return {
+                    "success": success,
+                    "data": info if success else None,
+                    "error": "Failed to set keyboard backlight brightness" if not success else None
                 }
 
             elif command == "get_supported_features":
